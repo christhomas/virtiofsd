@@ -9,13 +9,19 @@ use crate::filesystem::{DirEntry, DirectoryIterator};
 // Only the macOS __getdirentries64 parser uses try_into(); TryInto is not in
 // the 2018 prelude, and it is unused on Linux.
 #[cfg(target_os = "macos")]
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 use std::ffi::CStr;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::mem::size_of;
-use std::ops::{Deref, DerefMut};
+#[cfg(target_os = "linux")]
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
 use log::debug;
 
 use vm_memory::ByteValued;
@@ -82,33 +88,34 @@ pub struct ReadDir<P> {
     end: usize,
 }
 
+/// Everything a directory held at one moment.
+///
+/// APFS has no seek position to resume a listing from, so an offset is an index
+/// into a snapshot. One snapshot has to serve a whole listing: a new one for
+/// each request costs a read of the whole directory every time, and an index
+/// into it names another entry once the directory has changed.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub struct DirSnapshot {
+    /// Raw `__getdirentries64` records.
+    buf: Vec<u8>,
+    /// Where each record starts in `buf`.
+    starts: Vec<usize>,
+}
+
 #[cfg(target_os = "macos")]
 pub struct ReadDir<P> {
-    /// The full directory contents, read into an owned buffer.
     /// The generic `P` is kept for API compatibility but not used for storage.
     _phantom: std::marker::PhantomData<P>,
-    dir_buf: Vec<u8>,
-    current: usize,
-    end: usize,
-    /// Number of entries still to skip before we start returning results.
-    /// On macOS/APFS, directory seek positions are unreliable, so we always
-    /// read from the beginning and skip `offset` entries by count.
-    skip_remaining: usize,
-    /// 1-based entry index, used as the FUSE offset for each returned entry.
-    entry_index: u64,
+    snapshot: Arc<DirSnapshot>,
+    /// Index of the next entry. Its successor is the entry's FUSE offset.
+    next: usize,
 }
 
 #[cfg(target_os = "macos")]
 impl<P> Default for ReadDir<P> {
     fn default() -> Self {
-        ReadDir {
-            _phantom: std::marker::PhantomData,
-            dir_buf: Vec::new(),
-            current: 0,
-            end: 0,
-            skip_remaining: 0,
-            entry_index: 0,
-        }
+        Self::from_snapshot(Arc::default(), 0)
     }
 }
 
@@ -225,73 +232,91 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-impl<P: DerefMut<Target = [u8]>> ReadDir<P> {
-    /// On macOS/APFS, directory seek positions are unreliable. Instead of
-    /// seeking to `offset`, we always read from the beginning and treat
-    /// `offset` as the number of entries to skip. Each entry is assigned a
-    /// 1-based index as its FUSE offset.
-    pub fn new<D: AsRawFd>(dir: &D, offset: u64, _buf: P) -> io::Result<Self> {
-        // Always rewind to the start of the directory.
+impl DirSnapshot {
+    /// Reads all of `dir`, from its start.
+    pub fn read<D: AsRawFd>(dir: &D) -> io::Result<Self> {
+        // SAFETY: Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::lseek(dir.as_raw_fd(), 0, libc::SEEK_SET) };
         if res < 0 {
             return Err(io::Error::last_os_error());
         }
-
-        let mut rd = unsafe { Self::new_no_seek(dir, _buf)? };
-        rd.skip_remaining = offset as usize;
-        // entry_index starts at 0; it will be incremented as we iterate
-        // (including during skips), so after skipping N entries it will be N.
-        Ok(rd)
+        Self::read_from_here(dir)
     }
 
-    /// # Safety
-    /// Caller must ensure the fd is valid.
-    pub unsafe fn new_no_seek<D: AsRawFd>(dir: &D, _buf: P) -> io::Result<Self> {
-        // Read the entire directory into an owned buffer. We use a growing
-        // Vec because the FUSE-provided buffer may be too small for large
-        // directories (e.g. node_modules with 500+ entries). We read in
-        // 32KB chunks until __getdirentries64 returns 0 (end of directory).
-        let mut dir_buf = Vec::with_capacity(32 * 1024);
-        let chunk_size = 32 * 1024;
-
+    fn read_from_here<D: AsRawFd>(dir: &D) -> io::Result<Self> {
+        const CHUNK: usize = 128 * 1024;
+        let mut buf: Vec<u8> = Vec::new();
         loop {
-            let old_len = dir_buf.len();
-            dir_buf.resize(old_len + chunk_size, 0);
-
+            let len = buf.len();
+            buf.resize(len + CHUNK, 0);
             let mut basep: libc::off_t = 0;
+            // SAFETY: The kernel writes at most `CHUNK` bytes, which `buf` has past `len`.
             let res = unsafe {
                 __getdirentries64(
                     dir.as_raw_fd(),
-                    dir_buf[old_len..].as_mut_ptr() as *mut libc::c_char,
-                    chunk_size as libc::c_int,
+                    buf[len..].as_mut_ptr() as *mut libc::c_char,
+                    CHUNK as libc::c_int,
                     &mut basep,
                 )
             };
             if res < 0 {
                 return Err(io::Error::last_os_error());
             }
+            buf.truncate(len + res as usize);
             if res == 0 {
-                dir_buf.truncate(old_len);
                 break;
             }
-            dir_buf.truncate(old_len + res as usize);
         }
 
-        let end = dir_buf.len();
-        Ok(ReadDir {
-            _phantom: std::marker::PhantomData,
-            dir_buf,
-            current: 0,
-            end,
-            skip_remaining: 0,
-            entry_index: 0,
-        })
+        let mut starts = Vec::new();
+        let mut at = 0;
+        while buf.len() - at >= MACOS_DIRENT_NAME_OFFSET {
+            let reclen = u16::from_ne_bytes(buf[at + 16..at + 18].try_into().unwrap()) as usize;
+            if reclen < MACOS_DIRENT_NAME_OFFSET || reclen > buf.len() - at {
+                break;
+            }
+            starts.push(at);
+            at += reclen;
+        }
+        // A handle keeps the snapshot, and `buf` grew by a whole chunk for the last read.
+        buf.shrink_to_fit();
+        starts.shrink_to_fit();
+        Ok(DirSnapshot { buf, starts })
     }
 }
 
+#[cfg(target_os = "macos")]
+impl<P> ReadDir<P> {
+    /// Continues a listing of `snapshot` after its first `offset` entries.
+    pub fn from_snapshot(snapshot: Arc<DirSnapshot>, offset: u64) -> Self {
+        ReadDir {
+            _phantom: std::marker::PhantomData,
+            next: usize::try_from(offset).unwrap_or(usize::MAX),
+            snapshot,
+        }
+    }
+
+    /// Returns the number of entries that have not yet been consumed.
+    pub fn remaining(&self) -> usize {
+        self.snapshot.starts.len().saturating_sub(self.next)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<P: DerefMut<Target = [u8]>> ReadDir<P> {
+    /// # Safety
+    /// Caller must ensure the fd is valid.
+    pub unsafe fn new_no_seek<D: AsRawFd>(dir: &D, _buf: P) -> io::Result<Self> {
+        Ok(Self::from_snapshot(
+            Arc::new(DirSnapshot::read_from_here(dir)?),
+            0,
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl<P> ReadDir<P> {
     /// Returns the number of bytes from the internal buffer that have not yet been consumed.
-    /// Both the Linux and macOS `ReadDir` variants carry `current`/`end`, so this is shared.
     pub fn remaining(&self) -> usize {
         self.end.saturating_sub(self.current)
     }
@@ -341,54 +366,24 @@ impl<P: Deref<Target = [u8]>> DirectoryIterator for ReadDir<P> {
 }
 
 #[cfg(target_os = "macos")]
-impl<P: Deref<Target = [u8]>> DirectoryIterator for ReadDir<P> {
+impl<P> DirectoryIterator for ReadDir<P> {
     fn next(&mut self) -> Option<DirEntry<'_>> {
-        loop {
-            let rem = &self.dir_buf[self.current..self.end];
-            if rem.is_empty() || rem.len() < MACOS_DIRENT_NAME_OFFSET {
-                return None;
-            }
+        let start = *self.snapshot.starts.get(self.next)?;
+        self.next += 1;
 
-            // Parse the fixed-size fields manually from the byte buffer to
-            // avoid alignment issues.
-            let d_ino = u64::from_ne_bytes(rem[0..8].try_into().unwrap());
-            // d_seekoff at [8..16] — not used (unreliable on APFS)
-            let d_reclen = u16::from_ne_bytes(rem[16..18].try_into().unwrap());
-            let d_namlen = u16::from_ne_bytes(rem[18..20].try_into().unwrap()) as usize;
-            let d_type = rem[20];
+        // `DirSnapshot` checked that the whole record is there. Its fields are not
+        // aligned for a cast. d_seekoff, at 8..16, is unreliable on APFS.
+        let entry = &self.snapshot.buf[start..];
+        let d_ino = u64::from_ne_bytes(entry[0..8].try_into().unwrap());
+        let d_reclen = u16::from_ne_bytes(entry[16..18].try_into().unwrap()) as usize;
+        let d_type = entry[20];
 
-            if d_reclen == 0 || d_reclen as usize > rem.len() {
-                return None;
-            }
-
-            self.current += d_reclen as usize;
-            self.entry_index += 1;
-
-            // Skip entries that the guest has already seen.
-            if self.skip_remaining > 0 {
-                self.skip_remaining -= 1;
-                continue;
-            }
-
-            let name_start = MACOS_DIRENT_NAME_OFFSET;
-            let name_end = name_start + d_namlen;
-            if name_end > rem.len() {
-                return None;
-            }
-
-            let name = if name_end < rem.len() && rem[name_end] == 0 {
-                unsafe { CStr::from_bytes_with_nul_unchecked(&rem[name_start..=name_end]) }
-            } else {
-                strip_padding(&rem[name_start..name_end])
-            };
-
-            return Some(DirEntry {
-                ino: d_ino,
-                offset: self.entry_index,
-                type_: d_type as u32,
-                name,
-            });
-        }
+        Some(DirEntry {
+            ino: d_ino,
+            offset: self.next as u64,
+            type_: d_type as u32,
+            name: strip_padding(&entry[MACOS_DIRENT_NAME_OFFSET..d_reclen]),
+        })
     }
 }
 

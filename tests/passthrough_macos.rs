@@ -172,8 +172,7 @@ fn open_rdwr(fs: &PassthroughFs, name: &str) -> (u64, u64) {
 /// no entries. Returns every entry name seen (including "." / "..").
 fn read_all_dir_names(fs: &PassthroughFs, inode: u64) -> Vec<CString> {
     // Cap entries consumed per readdir call so that the skip/offset logic is
-    // actually exercised across multiple pages (the macOS `ReadDir` reads the
-    // whole directory each call and skips `offset` entries by count). 137 is
+    // actually exercised across multiple pages. 137 is
     // deliberately not a divisor of 500 so partial final pages are hit.
     const PAGE: usize = 137;
 
@@ -469,6 +468,36 @@ fn symlink_readlink_roundtrip() {
 // ---------------------------------------------------------------------------
 // Test 8: mkdir / rename / unlink lifecycle
 // ---------------------------------------------------------------------------
+
+#[test]
+fn readdir_keeps_its_place_when_the_directory_changes() {
+    let (dir, fs) = setup();
+    for i in 0..300 {
+        fs::write(dir.path().join(format!("file_{i:04}")), b"").unwrap();
+    }
+    let ctx = current_ctx();
+    let handle = fs.opendir(ctx, ROOT_ID, 0).unwrap().0.unwrap();
+    let names = |offset: u64, limit: usize| {
+        let mut rd = fs.readdir(ctx, ROOT_ID, handle, 4096, offset).unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = (names.len() < limit).then(|| rd.next()).flatten() {
+            names.push(entry.name.to_str().unwrap().to_owned());
+        }
+        names
+    };
+
+    let first = names(0, 100);
+    for name in first.iter().filter(|name| name.starts_with("file_")) {
+        fs::remove_file(dir.path().join(name)).unwrap();
+    }
+    let rest = names(100, usize::MAX);
+
+    // What the first page named is gone; nothing after it is skipped for that.
+    assert_eq!(first.len() + rest.len(), 302);
+    assert!(rest.iter().all(|name| !first.contains(name)));
+    // From the start again, the listing is a new one.
+    assert_eq!(names(0, usize::MAX).len(), rest.len() + 2);
+}
 
 #[test]
 fn mkdir_rename_unlink_lifecycle() {
