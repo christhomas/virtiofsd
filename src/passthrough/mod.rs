@@ -36,6 +36,8 @@ use crate::passthrough::util::{
     ebadf, is_safe_inode, openat, openat_verbose, reopen_fd_through_proc,
     translate_linux_seek_whence,
 };
+#[cfg(target_os = "macos")]
+use crate::read_dir::DirSnapshot;
 use crate::read_dir::ReadDir;
 use crate::soft_idmap::{self, GuestGid, GuestUid, HostGid, HostUid, Id, IdMap};
 use crate::util::{other_io_error, ResultErrorContext};
@@ -118,6 +120,10 @@ struct HandleData {
     // destination.  As long as `HandleMigrationInfo::new()` is cheap, we may as well
     // keep it always set.
     migration_info: HandleMigrationInfo,
+
+    /// What this directory held when its listing last began.
+    #[cfg(target_os = "macos")]
+    dir_snapshot: Mutex<Option<Arc<DirSnapshot>>>,
 }
 
 struct ScopedWorkingDirectory {
@@ -1221,6 +1227,8 @@ impl PassthroughFs {
             file: self.guest_fds.allocate(file)?.into(),
             file_type,
             migration_info: HandleMigrationInfo::new(flags as i32),
+            #[cfg(target_os = "macos")]
+            dir_snapshot: Mutex::default(),
         };
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
@@ -2038,15 +2046,36 @@ impl FileSystem for PassthroughFs {
         }
         let data = self.find_handle(handle, inode)?;
 
-        let buf = vec![0; size as usize];
+        #[cfg(target_os = "linux")]
+        let result = {
+            let buf = vec![0; size as usize];
 
-        // Since we are going to work with the kernel offset, we have to acquire the file
-        // lock for both the `lseek64` and `getdents64` syscalls to ensure that no other
-        // thread changes the kernel offset while we are using it.
-        #[allow(clippy::readonly_write_lock)]
-        let dir = data.file.get()?.write().unwrap();
+            // Since we are going to work with the kernel offset, we have to acquire the file
+            // lock for both the `lseek64` and `getdents64` syscalls to ensure that no other
+            // thread changes the kernel offset while we are using it.
+            #[allow(clippy::readonly_write_lock)]
+            let dir = data.file.get()?.write().unwrap();
 
-        let result = ReadDir::new(&*dir, offset, buf);
+            ReadDir::new(&*dir, offset, buf)
+        };
+
+        #[cfg(target_os = "macos")]
+        let result: io::Result<Self::DirIter> = {
+            let mut held = data.dir_snapshot.lock().unwrap();
+            // A listing from the start is a new one, as after rewinddir(3).
+            if offset == 0 || held.is_none() {
+                #[allow(clippy::readonly_write_lock)]
+                let dir = data.file.get()?.write().unwrap();
+                *held = Some(Arc::new(DirSnapshot::read(&*dir)?));
+            }
+            let rd = ReadDir::from_snapshot(held.clone().unwrap_or_default(), offset);
+            if rd.remaining() == 0 {
+                // The listing is over, and the guest may keep the handle open for long.
+                *held = None;
+            }
+            Ok(rd)
+        };
+
         match &result {
             Ok(rd) => log::debug!(
                 "readdir: ReadDir::new succeeded, remaining={}",
@@ -2144,6 +2173,8 @@ impl FileSystem for PassthroughFs {
                     file: self.guest_fds.allocate(file)?.into(),
                     file_type: FileType::from_mode(mode),
                     migration_info: HandleMigrationInfo::new(flags),
+                    #[cfg(target_os = "macos")]
+                    dir_snapshot: Mutex::default(),
                 };
 
                 self.handles.write().unwrap().insert(handle, Arc::new(data));

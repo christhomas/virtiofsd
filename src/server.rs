@@ -1158,24 +1158,32 @@ impl<F: FileSystem + Sync> Server<F> {
     ) -> io::Result<(DirEntry<'d>, Entry)> {
         let parent = in_header.nodeid.into();
         let name = dir_entry.name.to_bytes();
+        // We use 0 for the inode value to indicate a negative entry.
+        let negative = Entry {
+            inode: 0,
+            generation: 0,
+            attr: Attr {
+                ino: dir_entry.ino,
+                mode: dir_entry.type_ << 12,
+                ..Default::default()
+            },
+            attr_timeout: Duration::from_secs(0),
+            entry_timeout: Duration::from_secs(0),
+        };
         let entry = if name == CURRENT_DIR_CSTR || name == PARENT_DIR_CSTR {
-            // We use 0 for the inode value to indicate a negative entry.
-            Entry {
-                inode: 0,
-                generation: 0,
-                // Don't do lookups on the current directory or the parent directory, i.e. leave
-                // most fields 0.
-                attr: Attr {
-                    ino: dir_entry.ino,
-                    mode: dir_entry.type_ << 12,
-                    ..Default::default()
-                },
-                attr_timeout: Duration::from_secs(0),
-                entry_timeout: Duration::from_secs(0),
-            }
+            // Don't do lookups on the current directory or the parent directory, i.e. leave
+            // most fields 0.
+            negative
         } else {
-            self.fs
-                .lookup(Context::from(*in_header), parent, dir_entry.name)?
+            match self
+                .fs
+                .lookup(Context::from(*in_header), parent, dir_entry.name)
+            {
+                // The file went away after the directory was read. An error here would end
+                // the guest's whole listing.
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => negative,
+                result => result?,
+            }
         };
 
         Ok((dir_entry, entry))
@@ -1893,6 +1901,49 @@ mod tests {
     use super::*;
 
     const SUP_GROUPS_EXT_TYPE: u32 = 32;
+
+    struct NoEntries;
+
+    impl DirectoryIterator for NoEntries {
+        fn next(&mut self) -> Option<DirEntry<'_>> {
+            None
+        }
+    }
+
+    /// A file system where every lookup fails with the given errno.
+    struct FailingLookup(i32);
+
+    impl FileSystem for FailingLookup {
+        type Inode = u64;
+        type Handle = u64;
+        type DirIter = NoEntries;
+
+        fn lookup(&self, _ctx: Context, _parent: u64, _name: &CStr) -> io::Result<Entry> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+    }
+
+    #[test]
+    fn readdirplus_lists_a_file_that_went_away_without_its_attributes() {
+        let name = CString::new("gone").unwrap();
+        let dirent = || DirEntry {
+            ino: 7,
+            offset: 3,
+            type_: u32::from(libc::DT_REG),
+            name: &name,
+        };
+        let header = InHeader::default();
+
+        let (listed, entry) = Server::new(FailingLookup(libc::ENOENT))
+            .handle_dirent(&header, dirent())
+            .unwrap();
+        assert_eq!(listed.offset, 3);
+        assert_eq!(entry.inode, 0);
+        assert_eq!(entry.attr.ino, 7);
+
+        let other = Server::new(FailingLookup(libc::EIO)).handle_dirent(&header, dirent());
+        assert_eq!(other.err().unwrap().raw_os_error(), Some(libc::EIO));
+    }
 
     fn build_sup_groups_request(extension_size: u32) -> (usize, Vec<u8>) {
         let name = b"virtiofs-probe.txt\0";

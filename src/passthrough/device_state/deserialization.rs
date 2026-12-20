@@ -536,6 +536,8 @@ impl serialized::Handle {
             file,
             file_type: FileType::from_mode(inode.mode),
             migration_info,
+            #[cfg(target_os = "macos")]
+            dir_snapshot: Default::default(),
         };
         fs.handles
             .write()
